@@ -54,7 +54,9 @@ def require_web_auth(request: Request) -> None:
         token
         and settings.web_password
         and settings.web_password.strip()
-        and secrets.compare_digest(token, settings.web_password)
+        and secrets.compare_digest(
+            token.encode("utf-8"), settings.web_password.encode("utf-8")
+        )
     ):
         return
     client_ip = request.client.host if request.client else "unknown"
@@ -92,15 +94,20 @@ def require_api_key(request: Request) -> None:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if token in all_valid_keys:
+    if any(
+        secrets.compare_digest(token.encode("utf-8"), valid_k.encode("utf-8"))
+        for valid_k in all_valid_keys
+        if valid_k
+    ):
         return
-
     # 匹配管理密码（管理员具备超级 API 访问权限）
     if (
         token
         and settings.web_password
         and settings.web_password.strip()
-        and secrets.compare_digest(token, settings.web_password)
+        and secrets.compare_digest(
+            token.encode("utf-8"), settings.web_password.encode("utf-8")
+        )
     ):
         return
     client_ip = request.client.host if request.client else "unknown"

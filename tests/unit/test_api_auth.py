@@ -125,3 +125,26 @@ def test_require_web_auth_rejects_html_accept_spoofing(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         require_web_auth(req_spoof)
     assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token, expected", [("错误密钥", 401), ("本地密钥", 200)])
+async def test_unicode_query_tokens_return_auth_status(monkeypatch, token, expected):
+    monkeypatch.setattr(settings, "api_keys", frozenset({"本地密钥"}))
+    async with _build_client() as client:
+        response = await client.get("/protected", params={"key": token})
+    assert response.status_code == expected
+
+
+def test_unicode_management_password_uses_constant_time_bytes(monkeypatch):
+    monkeypatch.setattr(settings, "web_password", "管理密码")
+    monkeypatch.setattr(settings, "api_keys", frozenset({"fixture-key"}))
+    request = MagicMock(spec=Request)
+    request.headers = {}
+    request.query_params = {"key": "管理密码"}
+    require_web_auth(request)
+    require_api_key(request)
+    request.query_params = {"key": "错误密码"}
+    with pytest.raises(HTTPException) as error:
+        require_web_auth(request)
+    assert error.value.status_code == 401

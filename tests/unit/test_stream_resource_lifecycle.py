@@ -113,6 +113,7 @@ async def test_nonstream_client_cancellation_cleans_generation(monkeypatch, keep
         SimpleNamespace(
             create_task=create_task,
             wait_for=wait_for,
+            wait=asyncio.wait,
             shield=asyncio.shield,
             CancelledError=asyncio.CancelledError,
             gather=asyncio.gather,
@@ -201,6 +202,7 @@ async def test_response_lifecycle_awaits_cleanup_before_return(
         SimpleNamespace(
             create_task=create_task,
             wait_for=wait_for,
+            wait=asyncio.wait,
             shield=asyncio.shield,
             CancelledError=asyncio.CancelledError,
             gather=asyncio.gather,

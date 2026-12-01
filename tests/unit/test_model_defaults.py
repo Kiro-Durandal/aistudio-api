@@ -360,6 +360,12 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
     assert svc.is_paid_model("gemini-4-argon") is True
     assert svc.is_model_allowed_for_tier("gemini-4-argon", "Free") is False
     assert svc.is_model_allowed_for_tier("gemini-4-argon", "Pro") is True
+    assert svc.is_paid_model("gemini-4-neon") is True
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Free") is False
+    assert svc.is_model_allowed_for_tier("gemini-4-neon", "Pro") is True
+    assert resolve_tier_quota_limits(
+        "Pro", "gemini-4-neon", config_path=repo_config
+    ) == resolve_tier_quota_limits("Pro", "gemini-4-argon", config_path=repo_config)
     assert svc.is_paid_model("gemini-4-carbon") is True
     assert svc.is_model_allowed_for_tier("gemini-4-carbon", "Pro") is False
     assert svc.is_model_allowed_for_tier("gemini-4-carbon", "Ultra") is True
@@ -407,3 +413,78 @@ def test_validate_config_sections_rejects_invalid_quota_and_rotator():
 
     with pytest.raises(ValueError, match="stickiness_threshold"):
         validate_config_sections({"rotator": {"stickiness_threshold": 1.5}})
+
+
+def test_partial_rotator_config_deep_merges_defaults_without_key_error(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    from aistudio_api.application.account_rotator import AccountRotator, AccountStats
+    from aistudio_api.infrastructure.account.account_store import (
+        AccountMeta,
+        AccountStore,
+    )
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_rotator_settings,
+        invalidate_config_cache,
+    )
+
+    partial_cfg = tmp_path / "partial_rotator.yaml"
+    partial_cfg.write_text("rotator:\n  max_retries: 3\n", encoding="utf-8")
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(partial_cfg))
+    invalidate_config_cache()
+
+    rot_cfg = get_configured_rotator_settings(partial_cfg)
+    assert rot_cfg["max_retries"] == 3
+    assert isinstance(rot_cfg["tier_weights"], dict)
+    assert isinstance(rot_cfg["cooldowns"], dict)
+
+    store = MagicMock(spec=AccountStore)
+    acc = AccountMeta(
+        id="acc_1", name="Test", email="t@example.com", created_at="2026-01-01"
+    )
+    store.list_accounts.return_value = [acc]
+    rotator = AccountRotator(store)
+    stats = AccountStats(account_id="acc_1")
+    score = rotator._score_candidate(
+        acc, stats, "gemini-3.8-flash", current_account_id="acc_1"
+    )
+    assert isinstance(score, float)
+    stats.record_rate_limited("gemini-3.8-flash")
+    assert stats.get_cooldown_remaining("gemini-3.8-flash") > 0
+
+
+def test_resolve_model_defaults_invalidates_compiled_cache_on_mtime_ns_change(
+    tmp_path,
+):
+    import os
+
+    config_path = tmp_path / "hot_reload.yaml"
+    config_path.write_text(
+        """
+model_defaults:
+  models:
+    gemini-3.7-flash:
+      generation_config_defaults:
+        temperature: 0.2
+""",
+        encoding="utf-8",
+    )
+    first = resolve_model_defaults("gemini-3.7-flash", config_path=config_path)
+    assert first.generation_config_defaults["temperature"] == 0.2
+
+    old_ns = config_path.stat().st_mtime_ns
+    config_path.write_text(
+        """
+model_defaults:
+  models:
+    gemini-3.7-flash:
+      generation_config_defaults:
+        temperature: 0.9
+""",
+        encoding="utf-8",
+    )
+    os.utime(config_path, ns=(old_ns + 1_000_000, old_ns + 1_000_000))
+    second = resolve_model_defaults("gemini-3.7-flash", config_path=config_path)
+    assert second.generation_config_defaults["temperature"] == 0.9

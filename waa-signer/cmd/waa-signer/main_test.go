@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -284,6 +285,31 @@ func TestWorkerPoolForceRecreateKeepsCurrentRotation(t *testing.T) {
 	again := acquireOffline(t, pool, offlineCookies)
 	if again.poolState != "hot" || factory.calls() != 2 {
 		t.Fatal("forced rebuild forgot the caller input fingerprint")
+	}
+}
+
+func TestWorkerPoolForceRecreateReplacesExpiredCookiesFromInput(t *testing.T) {
+	pool, factory := newOfflinePool()
+	first := acquireOffline(t, pool, offlineCookies)
+	worker := first.worker.(*fakePoolWorker)
+	first.Release()
+
+	expiredState := offlineState(t, offlineCookies)
+	for i := range expiredState.Cookies {
+		if expiredState.Cookies[i].Name == "__Secure-1PSIDTS" {
+			expiredState.Cookies[i].Value = "fixture-expired-ts"
+			expiredState.Cookies[i].Expires = float64(time.Now().Add(-time.Hour).Unix())
+		}
+	}
+	worker.setStorage(expiredState)
+
+	freshCookies := strings.Replace(offlineCookies, "fixture-old-ts", "fixture-fresh-ts", 1)
+	lease := acquireOffline(t, pool, freshCookies)
+	if err := lease.Recreate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := cookieFixtureValue(t, factory.input(1), "__Secure-1PSIDTS"); got != "fixture-fresh-ts" {
+		t.Fatalf("expected fresh input cookie after expired worker cookie eviction, got %q", got)
 	}
 }
 
@@ -703,5 +729,89 @@ func TestServeIPCCancelInterruptsUnclosableInput(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("context cancellation did not interrupt idle IPC input")
+	}
+}
+
+func TestWorkerPoolEvictsExpiredIdleEntries(t *testing.T) {
+	pool, factory := newOfflinePool()
+
+	// Acquire first worker
+	lease1, err := pool.AcquireWorker(context.Background(), offlineCookies, 0, "gemini-3.7-flash", "")
+	if err != nil {
+		t.Fatalf("acquire worker 0 failed: %v", err)
+	}
+	key1 := lease1.key
+	// Backdate entry1 beyond maxWorkerAge
+	lease1.entry.createdAt = time.Now().Add(-maxWorkerAge - time.Minute)
+	lease1.entry.lastUsed = lease1.entry.createdAt
+	lease1.Release()
+
+	// Acquiring a different worker triggers evictExpiredEntries(key2)
+	lease2, err := pool.AcquireWorker(context.Background(), offlineCookies, 1, "gemini-3.7-flash", "")
+	if err != nil {
+		t.Fatalf("acquire worker 1 failed: %v", err)
+	}
+	lease2.Release()
+
+	pool.mu.RLock()
+	_, stillPresent := pool.entries[key1]
+	pool.mu.RUnlock()
+	if stillPresent {
+		t.Fatalf("expected expired worker entry %s to be evicted from pool.entries", key1)
+	}
+	if factory.calls() != 2 || pool.ActiveCount() != 1 {
+		t.Fatalf("expected 1 active worker after eviction, got calls=%d active=%d", factory.calls(), pool.ActiveCount())
+	}
+}
+
+type yieldingCloseWorker struct{ *fakePoolWorker }
+
+func (worker yieldingCloseWorker) Close() error {
+	// Allow a concurrent lookup to queue behind the entry being evicted.
+	runtime.Gosched()
+	return worker.fakePoolWorker.Close()
+}
+
+func TestWorkerPoolConcurrentExpiryKeepsWorkersRegistered(t *testing.T) {
+	pool, _ := newOfflinePool()
+	var workersMu sync.Mutex
+	var workers []*fakePoolWorker
+	pool.factory = func(_ context.Context, _ string, _ camoufoxnative.Options, state aistudio.StorageState) (poolWorker, error) {
+		worker := &fakePoolWorker{storage: state, phase: aistudio.WorkerReady}
+		workersMu.Lock()
+		workers = append(workers, worker)
+		workersMu.Unlock()
+		return yieldingCloseWorker{worker}, nil
+	}
+	var waiting sync.WaitGroup
+	for caller := range 6 {
+		waiting.Add(1)
+		go func() {
+			defer waiting.Done()
+			for range 60 {
+				lease, err := pool.AcquireWorker(context.Background(), offlineCookies, caller%3, defaultModel, "")
+				if err != nil {
+					t.Errorf("acquire worker: %v", err)
+					return
+				}
+				pool.mu.RLock()
+				registered := pool.entries[lease.key] == lease.entry
+				pool.mu.RUnlock()
+				lease.entry.createdAt = time.Now().Add(-maxWorkerAge - time.Minute)
+				lease.Release()
+				if !registered {
+					t.Error("request acquired a detached entry during concurrent eviction")
+					return
+				}
+				runtime.Gosched()
+			}
+		}()
+	}
+	waiting.Wait()
+	pool.CloseAll()
+	for _, worker := range workers {
+		if got := worker.closeCount(); got != 1 {
+			t.Errorf("worker closed %d times; all created workers must be reclaimed exactly once", got)
+		}
 	}
 }

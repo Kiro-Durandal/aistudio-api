@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -208,3 +210,69 @@ async def test_legacy_remote_url_and_proxy_cannot_redirect_signing(
         http_client.assert_not_called()
     finally:
         await manager.stop()
+
+
+def test_staging_uses_private_fresh_copies(monkeypatch, tmp_path, signer_binary):
+    prefix = tmp_path / "prefix"
+    monkeypatch.setenv("PREFIX", str(prefix))
+    old_cache = prefix / "tmp" / "aistudio-api-bin"
+    old_cache.mkdir(parents=True)
+    planted = old_cache / signer_binary.name
+    planted.write_bytes(b"X" * signer_binary.stat().st_size)
+    os.utime(
+        planted, ns=(signer_binary.stat().st_atime_ns, signer_binary.stat().st_mtime_ns)
+    )
+    planted.chmod(0o700)
+    first = daemon._stage_executable_binary(signer_binary)
+    second = daemon._stage_executable_binary(signer_binary)
+    assert first != second and first.parent != old_cache
+    for staged in (first, second):
+        assert staged.read_bytes() == signer_binary.read_bytes()
+        assert stat.S_IMODE(staged.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o700
+    manager = daemon.LocalSignerProcess(signer_binary)
+    manager._staged_binary = first
+    manager.stop_sync()
+    assert not first.parent.exists()
+    assert second.exists() and planted.exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_staged_exec_cleans_owned_copy(monkeypatch, signer_binary):
+    import errno
+
+    staged_paths = []
+    original_stage = daemon._stage_executable_binary
+
+    def stage(binary):
+        staged = original_stage(binary)
+        staged_paths.append(staged)
+        return staged
+
+    monkeypatch.setenv("PREFIX", str(signer_binary.parent / "prefix"))
+    monkeypatch.setattr(daemon, "_stage_executable_binary", stage)
+    monkeypatch.setattr(
+        asyncio,
+        "create_subprocess_exec",
+        AsyncMock(
+            side_effect=[
+                PermissionError(errno.EACCES, "fixture"),
+                OSError("fixture exec failure"),
+            ]
+        ),
+    )
+    manager = daemon.LocalSignerProcess(signer_binary)
+    with pytest.raises(TransportError, match="启动失败"):
+        await manager.ensure_started()
+    assert len(staged_paths) == 1
+    assert not staged_paths[0].parent.exists()
+    assert manager._staged_binary is None and not manager.is_running
+
+
+def test_unwritable_state_never_falls_back_to_shared_temp(monkeypatch, tmp_path):
+    blocked = tmp_path / "blocked-data"
+    blocked.write_text("fixture")
+    monkeypatch.setattr(daemon.settings, "data_dir", str(blocked))
+    manager = daemon.LocalSignerProcess()
+    with pytest.raises(TransportError, match="无法写入"):
+        manager._resolve_state_dir()
